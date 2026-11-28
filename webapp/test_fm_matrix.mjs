@@ -2,7 +2,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import {
   DRUM_DEFAULTS, DRUM_VOICES, FACTORY_PATCHES, PATCHES, OPERATOR_ADSR_DEFAULTS, OPERATOR_FIXED_HZ, applyFmPatch,
-  fmDefaultValue, fmGroups, normalizeDrumPatch, normalizeFmPatch, rebasePreset,
+  fmDefaultValue, fmGroups, normalizeDrumPatch, normalizeFmPatch, rebasePreset, sharedFmPatch,
 } from "./static/fm-patches.mjs";
 
 const workletUrl = new URL("./static/fm-worklet.js", import.meta.url);
@@ -100,14 +100,60 @@ const kit = new Processor();
 kit.handleMessage({ type: "drum-patch", note: 42, values: { decay: 14, "cutoff.1": 2200 } });
 for (const note of [42, 46]) kit.handleMessage({ type: "note", role: "drums", note });
 const [closed, open] = kit.voices;
-if (closed.drumOverrides.decay !== 14 || closed.patch.cutoff[1] !== 2200
-  || open.drumOverrides !== DRUM_DEFAULTS[46] || open.patch.cutoff[1] !== 15000 || open.drumOverrides.decay !== 7) {
+if (closed.patch.hitDecay !== 1 / 14 || closed.patch.cutoff[1] !== 2200
+  || open.patch.cutoff[1] !== 15000 || open.patch.hitDecay !== 1 / 7) {
   throw new Error("Drum piece edits must affect only notes of the corresponding piece");
 }
 kit.handleMessage({ type: "drum-patch", note: 42, values: {} });
 kit.handleMessage({ type: "note", role: "drums", note: 42 });
-if (kit.voices.at(-1).drumOverrides !== DRUM_DEFAULTS[42] || kit.voices.at(-1).patch !== PATCHES.drums) {
+if (kit.voices.at(-1).patch.hitDecay !== 1 / DRUM_DEFAULTS[42].decay) {
   throw new Error("Reset must restore the project's drum piece");
+}
+
+const sharedKit = new Processor();
+sharedKit.handleMessage({ type: "note", role: "drums", note: 36, duration: .025 });
+sharedKit.handleMessage({ type: "note", role: "drums", note: 38, duration: .025 });
+const [fmKick, fmSnare] = sharedKit.voices;
+if (!fmKick.isKick || fmSnare.isKick || fmKick.role !== "drums" || !fmSnare.fixedOperatorSteps[0]) {
+  throw new Error("Shared FM must preserve the drum kit and Kick routing");
+}
+const measurePitch = t => {
+  fmKick.phases[0] = 0;
+  sharedKit.pitchedSample(fmKick, t);
+  return fmKick.phases[0] * SAMPLE_RATE / TAU;
+};
+if (Math.abs(measurePitch(.00001) - 192) > 1 || Math.abs(measurePitch(.095) - 46) > 1) {
+  throw new Error("The fixed-frequency operator must follow the programmed pitch fall");
+}
+function captureFmDrum(note, duration, values = {}) {
+  const processor = new Processor();
+  processor.handleMessage({ type: "drum-patch", note, values });
+  processor.handleMessage({ type: "note", role: "drums", note, duration });
+  const block = [new Float32Array(128), new Float32Array(128)];
+  const result = new Float32Array(128 * 480);
+  for (let i = 0; i < result.length; i += 128) {
+    processor.process([], [block]);
+    result.set(block[0], i);
+  }
+  if (processor.voices.length || !result.every(Number.isFinite)) {
+    throw new Error("The short FM drum voice must finish on its own");
+  }
+  return result;
+}
+
+for (const note of [36, 38, 39, 42, 43, 46, 47, 50]) {
+  const tap = captureFmDrum(note, .025);
+  const held = captureFmDrum(note, 1);
+  if (!tap.some(sample => Math.abs(sample) > .001) || tap.some((sample, index) => sample !== held[index])) {
+    throw new Error("FM drum one-shots must sound the same for short and long MIDI gates");
+  }
+}
+const silentClap = captureFmDrum(39, .025, { noiseLayerLevel: 0 });
+if (silentClap.some(sample => sample !== 0)) throw new Error("The Clap must allow an independent noise-only voice");
+const noAdditionalBursts = captureFmDrum(39, .025, { "noiseBurst.0": 0, "noiseBurst.1": 0 });
+const tripleBurst = captureFmDrum(39, .025);
+if (!tripleBurst.subarray(520, 1080).some((sample, i) => sample !== noAdditionalBursts[520 + i])) {
+  throw new Error("The Clap second burst must contribute sound at its programmed offset");
 }
 
 const tomKit = new Processor();
@@ -116,9 +162,9 @@ for (const note of [43, 47, 50]) tomKit.handleMessage({ type: "note", role: "dru
 const tomBlock = [new Float32Array(128), new Float32Array(128)];
 tomKit.process([], [tomBlock]);
 const [lowTom, midTom, highTom] = tomKit.voices;
-if (tomKit.voices.some(voice => voice.drumSettings.kind !== "tom") ||
+if (tomKit.voices.some(voice => voice.patch.algorithm !== "parallel") ||
     !(lowTom.phases[0] < midTom.phases[0] && midTom.phases[0] < highTom.phases[0]) ||
-    highTom.drumOverrides.fundamental !== 166 || lowTom.drumOverrides || midTom.drumOverrides ||
+    highTom.patch.operatorHz[0] !== 166 || lowTom.patch.operatorHz[0] !== 78 || midTom.patch.operatorHz[0] !== 110 ||
     !tomBlock[0].some(sample => Math.abs(sample) > .0001)) {
   throw new Error("The three toms must have distinct pitches and independently editable patches");
 }
@@ -168,15 +214,23 @@ const bassLfo = new Processor();
 bassLfo.handleMessage({ type: "note", role: "bass", regionId: "first", note: 36, onsetBeat: 0, beatSeconds: .5 });
 bassLfo.handleMessage({ type: "note", role: "bass", regionId: "second", note: 36, onsetBeat: .25, beatSeconds: .5 });
 const [onBeatBass, offBeatBass] = bassLfo.voices;
-const peak = bassVolumeGain(onBeatBass, 0);
-const trough = bassVolumeGain(onBeatBass, .125);
-if (peak < .99 || trough > .29 || Math.abs(trough - bassVolumeGain(offBeatBass, 0)) > .002) {
+const peak = volumeLfoGain(onBeatBass, 0);
+const trough = volumeLfoGain(onBeatBass, .125);
+if (peak < .99 || trough > .29 || Math.abs(trough - volumeLfoGain(offBeatBass, 0)) > .002) {
   throw new Error("Bass amplitude must follow the beat across separate note starts");
 }
 bassLfo.handleMessage({ type: "instrument-patch", role: "bass", values: { volumeLfoDepth: 0 } });
 bassLfo.handleMessage({ type: "note", role: "bass", regionId: "third", note: 36, onsetBeat: .25, beatSeconds: .5 });
-if (bassVolumeGain(bassLfo.voices.at(-1), 0) !== 1) {
+if (volumeLfoGain(bassLfo.voices.at(-1), 0) !== 1) {
   throw new Error("Turning the Bass LFO depth to zero must restore a constant gain");
+}
+
+const bassPresence = new Processor();
+bassPresence.handleMessage({ type: "presence", regions: [{ id: "bass", role: "bass", note: 36, mix: 1 }] });
+const bassPresenceBlock = [new Float32Array(128), new Float32Array(128)];
+bassPresence.process([], [bassPresenceBlock]);
+if (!bassPresenceBlock[0].every(Number.isFinite) || !bassPresenceBlock[0].some(sample => Math.abs(sample) > 0)) {
+  throw new Error("Sustained Bass must also use a valid shared FM patch");
 }
 
 const timed = new Processor();
@@ -594,7 +648,7 @@ console.log("FM matrix: 81 cells, " + BANK_PARAMETERS.length + " parameters, DSP
 
 const context = {
   DRUM_DEFAULTS, DRUM_VOICES, FACTORY_PATCHES, PATCHES, OPERATOR_ADSR_DEFAULTS, OPERATOR_FIXED_HZ,
-  applyFmPatch, normalizeDrumPatch, normalizeFmPatch,
+  applyFmPatch, normalizeDrumPatch, normalizeFmPatch, sharedFmPatch,
   fmDefaultValue, fmGroups, rebasePreset,
   sampleRate: 48000,
   AudioWorkletProcessor: class {

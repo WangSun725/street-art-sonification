@@ -171,6 +171,27 @@ const shaping = [
 ];
 
 const optional = control => ({ ...control, optional: true });
+const fmTransientGroups = [
+  { label: "One-shot and pitch fall", collapsible: true, fields: [
+    optional(field("hitDecay", "One-shot decay (0 = ADSR)", 0, .45, .001, "s", 0)),
+    optional(field("pitchFallTime", "Pitch fall time", .001, .2, .001, "s", .02)),
+    ...Array.from({ length: 4 }, (_, index) => optional(field(
+      `operatorPitchDrop.${index}`, `Operator ${index + 1} pitch fall`, 0, 600, 1, "Hz", 0,
+    ))),
+    optional(field("fundamentalMix", "Extra fundamental", 0, 1, .01, "", .36)),
+  ] },
+  { label: "Independent noise", collapsible: true, fields: [
+    optional(field("noiseLayerLevel", "Noise level", 0, 2, .001, "×", 0)),
+    optional(field("noiseLayerDrive", "Noise drive", 1, 5, .01, "×", 1)),
+    optional(field("noiseLayerAttack", "Noise attack", 0, .05, .0005, "s", .001)),
+    optional(field("noiseLayerDecay", "Noise decay", .001, .40, .001, "s", .03)),
+    optional(field("noiseLayerLowHz", "High-pass (0 = off)", 0, 12000, 1, "Hz", 0)),
+    optional(field("noiseLayerHighHz", "Low-pass (0 = off)", 0, 16000, 1, "Hz", 0)),
+    optional(field("noiseBurst.0", "Second burst (0 = off)", 0, .1, .0001, "s", 0)),
+    optional(field("noiseBurst.1", "Third burst (0 = off)", 0, .1, .0001, "s", 0)),
+    optional(field("noiseBurstTaper", "Later bursts decay faster", 0, 1, .01, "", 0)),
+  ] },
+];
 const operatorGroups = Array.from({ length: 4 }, (_, index) => {
   const envelopeKey = `operatorEnvelope.${index}`;
   const tuningKey = `operatorTuning.${index}`;
@@ -260,6 +281,7 @@ export function fmGroups(role, { expanded = false } = {}) {
       ] });
       groups.push(
         ...operatorGroups,
+        ...fmTransientGroups,
         { label: "Oscillator blend", fields: patch.sawWidth
           ? [...oscillatorBlend, pulseWidthMotion, field("sawBlend", "Stereo saw blend", 0, 1, .01, "", 0)]
           : [...oscillatorBlend, pulseWidthMotion] },
@@ -307,14 +329,133 @@ function normalizeValues(groups, values, defaultValue) {
 const decay = (min, max) => field("decay", "Decay rate", min, max, .1, "s⁻¹");
 const mix = (key, label, max = 1) => field(key, label, 0, max, .01);
 const hz = (key, label, min, max) => field(key, label, min, max, 1, "Hz");
-const drumVoice = (label, defaults, fields) => ({
-  label, defaults,
-  groups: [
+const drumFmBody = { label: "FM drum body", fields: [
+  optional({ ...envelopeFields[0], fallback: .001 }),
+  ...Array.from({ length: 4 }, (_, index) => [
+    optional(waveform(`waveforms.${index}`, `Operator ${index + 1} waveform`)),
+    optional({ ...hz(`operatorHz.${index}`, `Operator ${index + 1} frequency`, 20, 16000), fallback: 440 }),
+    optional(field(`operatorGain.${index}`, `Operator ${index + 1} level`, 0, 1.5, .01, "×", 1)),
+  ]).flat(),
+  optional(field("indices.1", "FM depth", 0, 10, .01, "×", 0)),
+], collapsible: true };
+
+function drumVoice(label, defaults, fields) {
+  return { label, defaults, groups: [
     { label: "Drum voice", fields },
     { label: "Filter and drive", fields: [{ ...filter[1], label: "Cutoff", min: 600 }, ...filter.slice(2)] },
     drumCircuit,
-  ],
-});
+    drumFmBody,
+    ...fmTransientGroups,
+  ] };
+}
+
+const drumFmFields = [drumFmBody, ...fmTransientGroups].flatMap(group => group.fields);
+const hitVoice = {
+  algorithm: "serial", ratios: [1, 1, 1, 1], indices: [0, 0, 0, 0], modDecay: [.1, .04, .04, .04],
+  operatorTuning: ["fixed", "fixed", "fixed", "fixed"], operatorHz: [169, 317, 440, 440],
+  fundamentalMix: 0, modAttack: .001, modSustain: 1, vibrato: [0, 0], motion: [0, 0],
+  noise: 0, transient: 0, analogMix: 0, fold: 0, crush: 0, glitch: 0,
+};
+
+function drumFmValues(note, patch, edits) {
+  const defaults = DRUM_VOICES[note]?.defaults;
+  const settings = { ...defaults, ...edits };
+  const cutoff = edits?.["cutoff.1"] ?? (patch.cutoff[1] === FACTORY_PATCHES.drums.cutoff[1] ? 11500 : patch.cutoff[1]);
+  const drive = (edits?.drive ?? patch.drive) / FACTORY_PATCHES.drums.drive;
+  const decayRate = settings.decay ?? 17;
+  const values = { ...hitVoice, "amp.0": patch.amp[0], "cutoff.1": cutoff, drive, hitDecay: 1 / decayRate,
+    resonance: edits?.resonance ?? patch.resonance, "waveforms.0": settings.waveform ?? "sine",
+    noiseLayerDrive: Math.max(1, drive),
+    circuit: settings.circuit, circuitMix: settings.circuitMix, circuitRate: settings.circuitRate,
+  };
+  if (note === 36) {
+    const [fundamental, sweep, decay] = patch.kick ?? [];
+    return { ...values, "operatorHz.0": edits?.fundamental ?? fundamental ?? settings.fundamental,
+      "operatorPitchDrop.0": edits?.sweep ?? sweep ?? settings.sweep, pitchFallTime: 1 / settings.sweepRate,
+      hitDecay: 1 / (edits?.decay ?? decay ?? decayRate), level: (edits?.level ?? patch.kickLevel ?? settings.level) * 1.473,
+      noiseLayerLevel: settings.click * .2073, noiseLayerAttack: .0005, noiseLayerDecay: 1 / 155,
+      noiseLayerLowHz: 450, noiseLayerHighHz: 3200 };
+  }
+  if (note === 38) {
+    const [fundamental, decay, level] = patch.snare ?? [];
+    return { ...values, "operatorHz.0": edits?.fundamental ?? fundamental ?? settings.fundamental, "operatorHz.1": 317,
+      "operatorGain.0": settings.body, "indices.1": patch.impactSnare ? 1.8 : 1.4,
+      hitDecay: 1 / (edits?.decay ?? decay ?? patch.snareDecay ?? decayRate), level: (edits?.level ?? level ?? settings.level) * 1.452,
+      noiseLayerLevel: settings.noise * 2 / 3, noiseLayerDecay: 1 / decayRate,
+      noiseLayerHighHz: Math.min(16000, cutoff * .70) };
+  }
+  if (note === 39) {
+    return { ...values, "operatorGain.0": 0, hitDecay: .020, level: settings.level * 1.509,
+      noiseLayerLevel: .60, noiseLayerAttack: .0005, noiseLayerDecay: 1 / decayRate,
+      noiseLayerHighHz: cutoff, "noiseBurst.0": .018 * settings.spacing,
+      "noiseBurst.1": .038 * settings.spacing, noiseBurstTaper: 10 / decayRate };
+  }
+  if (note === 42 || note === 46 || note === 49) {
+    const metalPitch = settings.metalPitch ?? .91;
+    const metal = settings.metal ?? .2;
+    const tail = 1 / (edits?.decay ?? (settings.decay ?? 7) * (patch.hatDecay ?? 1));
+    return { ...values, algorithm: "additive", operatorHz: [2180, 3082.52, 3771.4, 5166.6].map(hz => hz * metalPitch),
+      operatorGain: [metal, metal, metal, metal], hitDecay: tail, level: (edits?.level ?? patch.hatLevel ?? settings.level ?? .14) * 2.85,
+      noiseLayerLevel: (settings.noise ?? .32) * .58, noiseLayerHighHz: cutoff, noiseLayerDecay: tail };
+  }
+  const tone = settings.fundamental ?? Math.max(45, 95 + (note - 37) * 18);
+  const sweep = settings.sweep ?? 65;
+  return { ...values, algorithm: "parallel", "operatorHz.0": tone, "operatorHz.2": tone * 1.63,
+    "operatorPitchDrop.0": sweep, "operatorPitchDrop.2": sweep * 1.63, pitchFallTime: 1 / 49,
+    "operatorGain.2": .3, "operatorEnvelope.2": "adsr", "operatorAttack.2": .001,
+    "operatorDecay.2": .045, "operatorSustain.2": .1, level: (settings.level ?? .22) * 1.8,
+    noiseLayerLevel: (settings.noise ?? .1) * .64, noiseLayerHighHz: cutoff, noiseLayerDecay: 1 / 112 };
+}
+
+export function sharedFmPatch(role, note, patch, drumEdits, boundary = false) {
+  if (boundary) return applyFmPatch(patch, { ...hitVoice, "amp.0": .001,
+    "operatorHz.0": 1700, "operatorHz.1": 2630, "indices.1": 2.6, hitDecay: 1 / 85, level: .12 });
+  if (role === "drums") {
+    const values = drumFmValues(note, patch, drumEdits);
+    const defaultAmp = FACTORY_PATCHES.drums.amp;
+    const durationScale = Math.min(3, Math.max(.25, Math.sqrt(patch.amp[1] / defaultAmp[1])
+      * (1 + patch.amp[2]) * Math.sqrt(patch.amp[3] / defaultAmp[3])));
+    values.hitDecay *= durationScale;
+    values.noiseLayerDecay *= durationScale;
+    for (const { key } of drumFmFields) {
+      if (drumEdits?.[key] !== undefined) values[key] = drumEdits[key];
+    }
+    return applyFmPatch(patch, values);
+  }
+  if (role === "bass") {
+    const fmAmount = patch.bassFmAmount ?? 0;
+    const bassBody = Math.max(0, .78 * patch.analogMix + .35 * patch.pulseMix + .22 * (patch.reese ?? 0));
+    return { ...patch, algorithm: "carriers", waveforms: ["sine", "sine", patch.acidWaveform ?? "sawtooth", "sine"],
+      ratios: [1, 2, 1, patch.metalBass ? patch.metalRatio : patch.bassFmRatio ?? 2.03],
+      operatorGain: [.63 + .74 * patch.cleanSub, .13 + 1.9 * patch.octaveBody, bassBody],
+      indices: [0, 0, 0, patch.metalBass ? 5.4 : .24 + fmAmount * (patch.bassFmIndex ?? 1.8)],
+      modDecay: [.1, .1, .1, patch.bassFmDecay ?? .12], modSustain: .14, modAttack: .001,
+      fundamentalMix: .24 + .18 * patch.cleanSub, vibrato: [0, 0], motion: [0, 0],
+      analogMix: 0, pulseMix: 0, filterEnvelopeHz: patch.metalBass ? 2800 : 1180,
+      filterEnvelopeDecay: .09, filterLfoRate: patch.bassSweep, filterLfoHz: patch.bassSweepDepth,
+      filterAccentHz: 1000, glide: 0, level: patch.level * 1.18 };
+  }
+  if (role === "percussion_texture") {
+    const shaker = note === 42 || note === 46;
+    const tap = note === 37 || note === 38 || note === 39;
+    const tone = note === 45 ? 178 : 130;
+    const tailScale = .54 + .24 * Math.min(2, patch.amp[1] / .085)
+      + .18 * patch.amp[2] + .13 * Math.min(3, patch.amp[3] / .045);
+    const tail = (shaker ? (note === 46 ? .050 : .024) : tap ? .016 : .045) * tailScale;
+    const cutoff = tap ? patch.cutoff[1] * .78 : patch.cutoff[1];
+    return applyFmPatch(patch, { ...hitVoice, "amp.0": Math.min(.015, patch.amp[0]),
+      "operatorGain.0": shaker || tap ? 0 : 1, "operatorHz.0": tone, "operatorHz.1": tone * 1.61,
+      "indices.1": .28, "operatorPitchDrop.0": 52, pitchFallTime: 1 / 42,
+      hitDecay: tail, noiseLayerDecay: shaker || tap ? tail : 1 / 92,
+      noiseLayerAttack: Math.min(.02, (shaker ? .0038 : .00025) + patch.amp[0] * .32),
+      noiseLayerHighHz: cutoff, noiseLayerDrive: Math.max(1, patch.drive / 1.25),
+      noiseLayerLowHz: shaker ? Math.min(3000, patch.cutoff[0] * .40) : 0,
+      noiseLayerLevel: shaker ? .67 : tap ? .68 : .31, "noiseBurst.0": note === 39 ? .013 : 0,
+      noiseBurstTaper: .28, level: patch.level * (shaker || tap ? 1.23 : 1.43) });
+  }
+  return patch;
+}
+
 const tomVoice = (label, fundamental, sweep, decayRate) => drumVoice(
   label, { kind: "tom", fundamental, sweep, decay: decayRate, noise: .14, level: .30 }, [
     waveform("waveform", "Head waveform"), hz("fundamental", "Body pitch", 45, 250),
@@ -353,15 +494,21 @@ function hatFields() {
   ];
 }
 
-export function drumDefaultValue(note, control, { factory = false } = {}) {
+export function drumDefaultValue(note, control, { factory = false, values } = {}) {
   const drum = DRUM_VOICES[note];
+  const reference = { ...DRUM_DEFAULTS[note], ...values };
+  if (drumFmFields.includes(control)) {
+    const mapped = drumFmValues(note, PATCHES.drums, reference);
+    const [property, index] = control.key.split(".");
+    return mapped[control.key] ?? (index === undefined ? mapped[property] : mapped[property]?.[Number(index)]) ?? control.fallback;
+  }
   const value = factory ? undefined : DRUM_DEFAULTS[note]?.[control.key];
   return value ?? drum?.defaults[control.key] ?? fmDefaultValue("drums", control);
 }
 
 export function normalizeDrumPatch(note, values, options) {
   return normalizeValues(DRUM_VOICES[note]?.groups || [], values,
-    control => drumDefaultValue(note, control, options));
+    control => drumDefaultValue(note, control, { ...options, values }));
 }
 
 export function rebasePreset(values, groups, defaultValue) {
@@ -382,7 +529,7 @@ export function applyFmPatch(base, values) {
   for (const [key, value] of Object.entries(values)) {
     const [property, index] = key.split(".");
     if (index === undefined) {
-      patch[property] = value;
+      patch[property] = Array.isArray(value) ? [...value] : value;
     } else {
       if (patch[property] === base[property]) patch[property] = [...(base[property] ?? [])];
       patch[property][Number(index)] = value;

@@ -1,9 +1,9 @@
 import {
   DRUM_VOICES, PROJECT_PRESET_NAMES, drumDefaultValue, fmDefaultValue, fmGroups, normalizeDrumPatch,
   normalizeFmPatch, rebasePreset,
-} from "./fm-patches.mjs?v=operator-adsr1";
+} from "./fm-patches.mjs?v=shared-fm1";
 import { drumPresets, instrumentPresets } from "./fm-editor-presets.mjs?v=short-kick1";
-import { PRESET_BANK_STORAGE, bankPatchValues, loadReviewedFmBank, readPresetBank } from "./fm-preset-bank.mjs?v=bundled-bank1";
+import { PRESET_BANK_STORAGE, bankPatchValues, loadReviewedFmBank, readPresetBank } from "./fm-preset-bank.mjs?v=shared-fm1";
 
 const instruments = {
   lead_synth: "Lead Synth",
@@ -19,12 +19,12 @@ const instruments = {
 const labels = {
   lead_synth: "Serial FM",
   counter_synth: "Parallel FM",
-  bass: "Acid voice · filter and tempo-synced LFO",
+  bass: "FM carriers · resonant filter and tempo-synced LFO",
   guitar: "Branched FM",
   pad: "Parallel FM",
   organ: "Parallel FM",
   keys_mallet: "Serial FM",
-  percussion_texture: "Noise and resonant percussion",
+  percussion_texture: "FM with one-shot envelopes and independent noise",
 };
 const storageKey = "street-art-fm-patch-draft-v2";
 const byId = id => document.getElementById(id);
@@ -106,8 +106,8 @@ function selection() {
   return role === "drums" ? [overrides.drums, drumNote] : [overrides.instruments, role];
 }
 
-function baseline(control) {
-  return role === "drums" ? drumDefaultValue(drumNote, control) : fmDefaultValue(role, control);
+function baseline(control, values) {
+  return role === "drums" ? drumDefaultValue(drumNote, control, { values }) : fmDefaultValue(role, control);
 }
 
 function normalise(values) {
@@ -159,8 +159,9 @@ function refreshFields() {
     const { control } = view;
     const value = values[control.key];
     const [dependency, required] = control.enabledBy ?? [];
-    const inactive = dependency && values[dependency] !== required;
-    view.show(value ?? baseline(control), value !== undefined, Boolean(activePreset || inactive));
+    const parent = dependency && fieldViews.find(candidate => candidate.control.key === dependency);
+    const inactive = parent && (values[dependency] ?? baseline(parent.control)) !== required;
+    view.show(value ?? baseline(control, values), value !== undefined, Boolean(activePreset || inactive));
   }
   updateButtons();
 }
@@ -301,7 +302,7 @@ function renderSelection() {
     ...presets.map((preset, index) => new Option(preset.fromBank ? "Bank · " + preset.name : preset.name, String(index))),
   );
   ui["patch-title"].textContent = isDrum ? DRUM_VOICES[drumNote].label : instruments[role];
-  ui["patch-info"].textContent = isDrum ? "Drums · MIDI note " + drumNote : labels[role];
+  ui["patch-info"].textContent = isDrum ? "Shared FM · MIDI note " + drumNote : labels[role];
   ui["drum-pieces"].hidden = ui["play-kit"].hidden = !isDrum;
   fieldViews.length = 0;
   const groups = isDrum ? DRUM_VOICES[drumNote].groups : fmGroups(role, { expanded: true });
@@ -314,12 +315,6 @@ function renderSelection() {
     grid.className = "knob-grid";
     grid.append(...group.fields.map(control => control.options ? makeChoice(control) : makeKnob(control)));
     section.append(heading);
-    if (drumNote === 36 && isDrum && group.label === "Filter and drive") {
-      const note = document.createElement("p");
-      note.className = "panel-note";
-      note.textContent = "Editing the filter or using an electronic circuit activates this stage.";
-      section.append(note);
-    }
     section.append(grid);
     return section;
   }));
@@ -383,7 +378,7 @@ async function getAudio() {
     const resumed = context.resume();
     audioPromise = (async () => {
       try {
-        await Promise.all([resumed, context.audioWorklet.addModule("./fm-worklet.js?v=operator-adsr1")]);
+        await Promise.all([resumed, context.audioWorklet.addModule("./fm-worklet.js?v=shared-fm1")]);
         const voice = new AudioWorkletNode(context, "street-art-fm", {
           numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
         });

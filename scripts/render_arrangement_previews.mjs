@@ -8,11 +8,14 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { productionTemplate, buildPerformanceCatalog } from "../webapp/static/genre-production.mjs";
+import * as fm from "../webapp/static/fm-patches.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STATIC = path.join(ROOT,"webapp/static");
 const appSource = fs.readFileSync(path.join(STATIC,"app.js"),"utf8");
 const workletSource = fs.readFileSync(path.join(STATIC,"fm-worklet.js"),"utf8");
+const fmBindings = ["DRUM_DEFAULTS", "DRUM_VOICES", "FACTORY_PATCHES", "PATCHES", "OPERATOR_ADSR_DEFAULTS",
+  "OPERATOR_FIXED_HZ", "applyFmPatch", "normalizeDrumPatch", "normalizeFmPatch", "sharedFmPatch"];
 const sourceLibrary = isMainThread ? process.argv.includes("--genre") : workerData.sourceLibrary;
 const production = isMainThread ? process.argv.includes("--production") : workerData.production;
 const performanceRound = isMainThread ? process.argv.includes("--performance") : workerData.performanceRound;
@@ -184,8 +187,9 @@ function renderDry(job,folder,bars) {
   const math=Object.create(Math);math.random=random;
   // Compile trusted local worklet code with lexical Web Audio globals. Keeping
   // millions of DSP Math calls outside a VM proxy makes batch rendering fast.
-  const Processor=new Function("sampleRate","AudioWorkletProcessor","registerProcessor","Math",workletSource+"\nreturn StreetArtFMProcessor;")(
-    SAMPLE_RATE,class{constructor(){this.port={onmessage:null};}},()=>{},math,
+  const Processor=new Function(...fmBindings,"sampleRate","AudioWorkletProcessor","registerProcessor","Math",
+    workletSource.replace(/^import .*;\n/, "")+"\nreturn StreetArtFMProcessor;")(
+    ...fmBindings.map(name => fm[name]),SAMPLE_RATE,class{constructor(){this.port={onmessage:null};}},()=>{},math,
   );
   const processor=new Processor();
   processor.handleMessage({type:"mix",regions:score.regions});

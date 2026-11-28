@@ -182,14 +182,14 @@ Artwork + artist statement ──→ Qwen3-VL region proposals
                                       ↓
                       Notes, timing and sound controls
                                       ↓
-                      Hybrid FM synthesis in Web Audio
+                     Shared four-operator Web Audio FM
 ```
 
 - **Qwen3-VL 2B Instruct 4-bit** names and locates visual elements. It uses the Artist Statement to look for painted subjects the artist highlights and to extract explicitly named colours.
 - **SAM 3** finds matching shapes. **SAM 2.1 Hiera Tiny** supplies masks where needed and can retry overlapping shapes with exclusion points. Independent painted elements claim their pixels before grounds and exposed surfaces. A named pigment can constrain a painted ground, and Qwen3-VL checks large gaps for missed elements. The final map assigns each covered pixel to one region for pointer, gaze, contours, and scans.
 - **The music engine** uses a shared four-bar progression with one chord per bar in 4/4, selected by dominant hue and average grayscale. Region detail density selects a group of candidates. The curated rhythm banks contain 25 Drum, 19 Percussion, 25 Organ, 30 Guitar and 20 Keys / Mallet phrases. The selected drum phrases keep their four-bar performances. The selected Percussion, Organ, Guitar and Keys rhythms repeat for four bars. Acid Bass, Arp and Pad each combine 26 source patterns into a motif, answer, return and ending. Acid Bass borrows the rhythm and derives pitches from the current chord. Lead selects from a shared pool of 260 four-measure vocal phrases drawn from 72 RWC Popular Music songs. It ranks phrases of the matching mode and density against the artwork’s chord sequence, prioritizing chord fit on accented and sustained notes. Lead preserves each selected phrase’s intervals after transposition. Both takes match Bass to the corresponding Drum pattern. Each B part excludes the rhythm or melody already selected for A and uses the same density band. Colours named in the Artist Statement or found in the artwork set tempo. See [Lead source and attribution](#lead-source-and-attribution).
 - **WebGazer** uses MediaPipe Face Mesh and calibrates a ridge regressor from clicks on known screen positions.
-- **Web Audio** uses a hybrid four-operator FM engine in an AudioWorklet with instrument patches, envelopes, LFOs, and tempo-synced effects.
+- **Web Audio** generates all nine parts in one four-operator FM engine in an AudioWorklet. Each drum piece selects its own patch, using fixed operator frequencies, pitch falls, one-shot envelopes, and independent filtered noise as needed. Acid Bass uses the shared operators and resonant filter with its note slide, accent, filter sweep, and beat-synced amplitude LFO. Existing presets retain their names, IDs and A/B selections.
 
 Qwen3-VL proposes concrete regions, SAM 3 and SAM 2.1 build their masks, and Qwen3-VL checks the categories against the masked artwork. Each category has a fixed default instrument in both Pointer / Gaze and Scan.
 

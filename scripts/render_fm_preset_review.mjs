@@ -34,7 +34,7 @@ const groupForPreset = preset => preset.note ?? preset.role;
 const worklet = fs.readFileSync(new URL("../webapp/static/fm-worklet.js", import.meta.url), "utf8").replace(/^import .*;\n/, "");
 const bindings = [
   "DRUM_DEFAULTS", "DRUM_VOICES", "FACTORY_PATCHES", "PATCHES", "OPERATOR_ADSR_DEFAULTS", "OPERATOR_FIXED_HZ",
-  "applyFmPatch", "normalizeDrumPatch", "normalizeFmPatch",
+  "applyFmPatch", "normalizeDrumPatch", "normalizeFmPatch", "sharedFmPatch",
 ];
 const Processor = new Function(...bindings, "sampleRate", "AudioWorkletProcessor", "registerProcessor",
   worklet + "\nreturn StreetArtFMProcessor;")(

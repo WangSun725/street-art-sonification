@@ -1,6 +1,6 @@
 import {
   DRUM_VOICES, PATCHES, drumDefaultValue, fmDefaultValue, fmGroups, normalizeDrumPatch, normalizeFmPatch,
-} from "./fm-patches.mjs?v=operator-adsr1";
+} from "./fm-patches.mjs?v=shared-fm1";
 
 export const PRESET_BANK_STORAGE = "street-art-fm-preset-bank-v1";
 export const PRESET_BANK_FORMAT = "street-art-fm-preset-bank";
@@ -34,6 +34,8 @@ export function snapshotBankPreset({ id, role, note, name, values }) {
   }
   const fields = new Map(groups.flatMap(group => group.fields.map(control => [control.key, control])));
   for (const [key, value] of Object.entries(values)) {
+    // The three-voice audition used a selector that is no longer needed.
+    if (role === "drums" && key === "drumEngine" && (value === "current" || value === "fm")) continue;
     const control = fields.get(key);
     if (!control || (control.options ? !Object.hasOwn(control.options, value)
       : !Number.isFinite(value) || value < control.min || value > control.max)) {

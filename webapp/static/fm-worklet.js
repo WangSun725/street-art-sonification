@@ -1,4 +1,4 @@
-import { DRUM_DEFAULTS, DRUM_VOICES, FACTORY_PATCHES, PATCHES, OPERATOR_ADSR_DEFAULTS, OPERATOR_FIXED_HZ, applyFmPatch, normalizeDrumPatch, normalizeFmPatch } from "./fm-patches.mjs?v=operator-adsr1";
+import { DRUM_DEFAULTS, DRUM_VOICES, FACTORY_PATCHES, PATCHES, OPERATOR_ADSR_DEFAULTS, OPERATOR_FIXED_HZ, applyFmPatch, normalizeDrumPatch, normalizeFmPatch, sharedFmPatch } from "./fm-patches.mjs?v=shared-fm1";
 
 // In Safari, reading the worklet global calls into WebKit. Read it once
 // for this context instead of looking it up for every sample of every voice.
@@ -28,14 +28,11 @@ const EXP_TABLE_SCALE = EXP_TABLE_SIZE / EXP_TABLE_MAX;
 const EXP_TABLE = new Float32Array(EXP_TABLE_SIZE);
 const SATURATION_TABLE_SCALE = 1024;
 const SATURATION_TABLE = new Float64Array(8 * SATURATION_TABLE_SCALE + 1);
-const KICK_CLICK_HIGHPASS = 1 - Math.exp(-TAU * 450 / SAMPLE_RATE);
-const KICK_CLICK_LOWPASS = 1 - Math.exp(-TAU * 3200 / SAMPLE_RATE);
 const BASS_SIDECHAIN_THRESHOLD = .085;
 const BASS_SIDECHAIN_MIN_GAIN = 10 ** (-2.5 / 20);
 const BASS_SIDECHAIN_ATTACK = 1 - Math.exp(-1 / (SAMPLE_RATE * .003));
 const BASS_SIDECHAIN_RELEASE = 1 - Math.exp(-1 / (SAMPLE_RATE * .040));
 const KICK_PEAK_DECAY = Math.exp(-1 / (SAMPLE_RATE * .012));
-const BASS_FM_LAYER_HIGHPASS = 1 - Math.exp(-TAU * 115 / SAMPLE_RATE);
 for (let index = 0; index < SINE_TABLE_SIZE; index++) {
   SINE_TABLE[index] = Math.sin(TAU * index / SINE_TABLE_SIZE);
 }
@@ -90,8 +87,16 @@ function waveformTable(shape, frequency) {
 }
 
 function tablesForPatch(patch, frequency) {
-  return patch.waveforms?.map((shape, index) => waveformTable(shape, patch.operatorTuning?.[index] === "fixed"
-    ? patch.operatorHz?.[index] ?? OPERATOR_FIXED_HZ : frequency * patch.ratios[index] * 1.5));
+  return patch.waveforms?.map((shape, index) => {
+    const base = patch.operatorTuning?.[index] === "fixed"
+      ? patch.operatorHz?.[index] ?? OPERATOR_FIXED_HZ : frequency * patch.ratios[index] * 1.5;
+    return waveformTable(shape, base + (patch.operatorPitchDrop?.[index] ?? 0));
+  });
+}
+
+function fixedPhaseStepsForPatch(patch) {
+  return patch.operatorTuning?.map((mode, index) => mode === "fixed"
+    ? TAU * (patch.operatorHz?.[index] ?? OPERATOR_FIXED_HZ) / SAMPLE_RATE : null);
 }
 
 function oscillatorSample(phase, table) {
@@ -125,10 +130,19 @@ function saturate(value) {
 function updatePitchedControls(voice) {
   const { patch, gemsBank: bank, brightness, saturation, texture, speed, chorus, harmonicIntensity } = voice;
   const controls = voice.pitchedControls ??= {};
+  if (voice.role === "drums") {
+    controls.vibratoDepth = 0;
+    controls.colourIndex = 1;
+    controls.cutoff = patch.cutoff[1] * bank.cutoff;
+    controls.operatorDetune = 0;
+    controls.drive = patch.drive * bank.drive;
+    return;
+  }
   const depth = (patch.vibrato[0] + chorus * .08 + speed * .025) * bank.vibrato * bank.lfo1Depth;
   controls.vibratoDepth = voice.tunedLead ? Math.min(LEAD_VIBRATO_LIMIT, depth) : depth;
   controls.colourIndex = .46 + brightness * .38 + saturation * .16 + speed * .28 + harmonicIntensity * .34;
-  controls.cutoff = (patch.cutoff[0] + (patch.cutoff[1] - patch.cutoff[0]) * brightness ** 1.45) * bank.cutoff;
+  controls.cutoff = (patch.cutoff[0] + (patch.filterEnvelopeHz ? patch.cutoff[1] * brightness
+    : (patch.cutoff[1] - patch.cutoff[0]) * brightness ** 1.45)) * bank.cutoff;
   controls.analogDetune = (patch.analogDetune || 0) * bank.stereo * (.62 + chorus * .56 + texture * .18);
   controls.operatorDetune = (texture * .0007 + chorus * .0018) * bank.detune * bank.stereo;
   controls.drive = patch.drive * bank.drive * (1 + saturation * .45 + harmonicIntensity * .35);
@@ -504,7 +518,8 @@ function modulationEnvelope(time, decay, sustain, attack = .004) {
 
 function operatorGainAt(voice, patch, index, time) {
   const settings = voice.operatorEnvelopes?.[index];
-  return (patch.operatorGain?.[index] ?? 1) * (settings ? envelope(time, voice.duration, settings) : 1);
+  const duration = voice.hitDecay ? voice.endTime : voice.duration;
+  return (patch.operatorGain?.[index] ?? 1) * (settings ? envelope(time, duration, settings) : 1);
 }
 
 function operatorModulationAt(voice, patch, index, time, sustain, attack) {
@@ -513,7 +528,27 @@ function operatorModulationAt(voice, patch, index, time, sustain, attack) {
     * (patch.operatorGain?.[index] ?? 1);
 }
 
-function bassVolumeGain(voice, time) {
+function noiseLayerForPatch(patch) {
+  if (!(patch.noiseLayerLevel > 0)) return null;
+  const filterRate = hz => hz > 0 ? 1 - Math.exp(-TAU * Math.min(hz, SAMPLE_RATE * .45) / SAMPLE_RATE) : 0;
+  const attack = patch.noiseLayerAttack ?? .001;
+  const decay = patch.noiseLayerDecay ?? .03;
+  const second = patch.noiseBurst?.[0] ?? 0;
+  const third = patch.noiseBurst?.[1] ?? 0;
+  const taper = patch.noiseBurstTaper ?? 0;
+  return { level: patch.noiseLayerLevel, drive: patch.noiseLayerDrive ?? 1, attack, rate: 1 / decay, second, third,
+    secondRate: (1 + taper) / decay, thirdRate: (1 + 2 * taper) / decay,
+    highpass: filterRate(patch.noiseLayerLowHz), lowpass: filterRate(patch.noiseLayerHighHz),
+    highMemory: 0, lowMemory: 0, end: Math.max(second, third) + attack + 8 * decay,
+  };
+}
+
+function oneShotEnvelope(time, attack, rate) {
+  if (time < 0) return 0;
+  return time < attack ? time / attack : fastExpNeg((time - attack) * rate);
+}
+
+function volumeLfoGain(voice, time) {
   const { volumeLfoDepth: depth = 0, volumeLfoRate: rate = 2 } = voice.patch || PATCHES.bass;
   if (depth === 0) return 1;
   const beatSeconds = voice.beatSeconds ?? .5;
@@ -687,11 +722,16 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       const role = PATCHES[item.role] ? item.role : "lead_synth";
       const note = clamp(Number(item.note) || 60, 0, 127);
       const visual = item.visual || {};
-      const patch = PATCHES[role];
       let voice = this.presences.get(id);
       if (!voice || voice.role !== role) {
+        const patch = sharedFmPatch(role, Math.round(note), PATCHES[role], DRUM_DEFAULTS[Math.round(note)]);
+        const fixedOperatorSteps = fixedPhaseStepsForPatch(patch);
         voice = {
           role,
+          patch,
+          operatorTables: tablesForPatch(patch, midiFrequency(note)),
+          fixedOperatorSteps,
+          customOperators: Boolean(fixedOperatorSteps?.some(Boolean) || patch.operatorGain),
           reducedQuality: this.voices.length + this.presences.size >= FULL_QUALITY_VOICES,
           note,
           frequency: midiFrequency(note),
@@ -710,10 +750,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
           kind: "presence",
           startFrame: this.frame,
           accentAt: -Infinity,
-          acidPhase: 0,
-          metalPhase: 0,
-          wobbleRate: clamp(Number(item.wobbleRate) || 2, .5, 8),
-          acidCutoff: 0,
           phases: [0, 0, 0, 0],
           unisonPhases: [0, 0],
           analogPhases: [0, .17, .38, .61, .83],
@@ -781,17 +817,16 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     this.addVoice(message, frame);
   }
 
-  notePatch(role, take, drumNote, drumOverrides, drumFilter, overrides, genre, production) {
+  notePatch(role, take, drumNote, drumOverrides, overrides, genre, production, boundary) {
     // Artwork notes share a patch until the corresponding preset or editor changes.
     const key = !genre && !production
-      ? role + (drumOverrides ? ":" + drumNote : "") + (take ? take === this.performancePatches.A ? ":A" : ":B" : "")
+      ? role + (boundary ? ":boundary" : role === "drums" || role === "percussion_texture" ? ":" + drumNote : "")
+        + (take ? take === this.performancePatches.A ? ":A" : ":B" : "")
       : null;
     if (key && this.notePatches.has(key)) return this.notePatches.get(key);
     const base = applyFmPatch(productionPatch(genre, role, production), take ? take.instruments[role] : overrides);
-    const shaped = drumFilter ? applyFmPatch(base, Object.fromEntries(
-      Object.entries(drumOverrides).filter(([name]) => name === "cutoff.1" || name === "resonance" || name === "drive"),
-    )) : base;
-    const patch = take ? applyFmPatch(shaped, overrides) : shaped;
+    const edited = take ? applyFmPatch(base, overrides) : base;
+    const patch = sharedFmPatch(role, drumNote, edited, drumOverrides, boundary);
     if (key) this.notePatches.set(key, patch);
     return patch;
   }
@@ -805,7 +840,8 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     const controls = message.controls || {};
     const targetFrequency = midiFrequency(note);
     const drumNote = Math.round(note);
-    const drum = role === "drums" && message.kind !== "boundary" ? DRUM_VOICES[drumNote] : null;
+    const boundary = message.kind === "boundary";
+    const drum = role === "drums" && !boundary ? DRUM_VOICES[drumNote] : null;
     const take = typeof message.reverseTake === "boolean"
       ? this.performancePatches?.[message.reverseTake ? "B" : "A"]
       : null;
@@ -813,8 +849,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       ? this.drumPatches.get(drumNote) ?? take?.drums[drumNote] ?? (message.genre ? undefined : DRUM_DEFAULTS[drumNote])
       : undefined;
     const overrides = this.instrumentPatches.get(role);
-    const drumFilter = drumOverrides && (drumOverrides.circuit || drumOverrides["cutoff.1"] !== undefined
-      || drumOverrides.resonance !== undefined || drumOverrides.drive !== undefined);
     const regionId = String(message.regionId || "global");
     const velocity = clamp(Number(message.velocity) || .7, 0, 1);
     const brightness = clamp(Number(controls.brightness ?? visual.brightness) || 0, 0, 1);
@@ -870,7 +904,7 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
         }
       }
     }
-    const patch = this.notePatch(role, take, drumNote, drumOverrides, drumFilter, overrides, message.genre, message.production);
+    const patch = this.notePatch(role, take, drumNote, drumOverrides, overrides, message.genre, message.production, boundary);
     const previousFrequency = this.lastFrequencyByRole.get(role);
     const glideSeconds = tunedLead ? 0 : patch.glide || 0;
     const tableFrequency = glideSeconds ? Math.max(targetFrequency, previousFrequency || 0) : targetFrequency;
@@ -880,15 +914,10 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
         patch.operatorDecay?.[index] ?? OPERATOR_ADSR_DEFAULTS[1],
         patch.operatorSustain?.[index] ?? OPERATOR_ADSR_DEFAULTS[2],
         patch.operatorRelease?.[index] ?? OPERATOR_ADSR_DEFAULTS[3]] : null);
-    const fixedOperatorSteps = patch.operatorTuning?.map((mode, index) => mode === "fixed"
-      ? TAU * (patch.operatorHz?.[index] ?? OPERATOR_FIXED_HZ) / SAMPLE_RATE : null);
-    const drumWaveform = drumOverrides?.waveform ?? drum?.defaults.waveform;
-    const drumBodyTable = drumWaveform ? waveformTable(drumWaveform, drum.defaults.kind === "tom"
-      ? (drumOverrides?.fundamental ?? drum.defaults.fundamental) + (drumOverrides?.sweep ?? drum.defaults.sweep)
-      : note === 36
-      ? (drumOverrides?.fundamental ?? patch.kick?.[0] ?? drum.defaults.fundamental)
-        + (drumOverrides?.sweep ?? patch.kick?.[1] ?? drum.defaults.sweep)
-      : (drumOverrides?.fundamental ?? patch.snare?.[0] ?? drum.defaults.fundamental) + 320) : undefined;
+    const fixedOperatorSteps = fixedPhaseStepsForPatch(patch);
+    const pitchDropSteps = patch.operatorPitchDrop?.some(Boolean)
+      ? patch.operatorPitchDrop.map(hz => TAU * hz / SAMPLE_RATE) : null;
+    const noiseLayer = noiseLayerForPatch(patch);
     const beatSeconds = clamp(Number(message.beatSeconds) || .5, .2, 1.5);
     const startedLate = Number.isFinite(message.time)
       ? Math.max(0, onsetFrame / SAMPLE_RATE - message.time) : 0;
@@ -896,8 +925,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     const beatAtStart = Number.isFinite(message.onsetBeat)
       ? message.onsetBeat + startedLate / beatSeconds
       : onsetFrame / SAMPLE_RATE / beatSeconds;
-    const percussionEnvelope = role === "percussion_texture" && message.genre
-      ? productionPatch(message.genre, role, message.production).amp : FACTORY_PATCHES[role].amp;
     const fixedPan = message.fixedPan === true;
     const initialPan = clamp(Number(message.pan) || 0, -1, 1);
     const panWidth = !fixedPan && (role === "bass" || (role === "drums" && note === 36)) ? .18 : 1;
@@ -910,15 +937,11 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       operatorTables,
       operatorEnvelopes,
       fixedOperatorSteps,
-      customOperators: Boolean(operatorEnvelopes?.some(Boolean) || fixedOperatorSteps?.some(Boolean) || patch.operatorGain),
-      drumBodyTable,
-      drumSettings: drum?.defaults,
-      drumOverrides,
-      drumEnvelope: role === "percussion_texture"
-        ? patch.amp.some((value, index) => value !== percussionEnvelope[index])
-        : role === "drums" && overrides && Object.keys(overrides).some(key => key.startsWith("amp.")),
-      drumFilter: drumFilter || (role === "drums" && overrides
-        && (overrides["cutoff.1"] !== undefined || overrides.resonance !== undefined || overrides.drive !== undefined)),
+      pitchDropSteps,
+      noiseLayer,
+      hitDecay: patch.hitDecay || 0,
+      customOperators: Boolean(operatorEnvelopes?.some(Boolean) || fixedOperatorSteps?.some(Boolean)
+        || pitchDropSteps || patch.operatorGain),
       beatSeconds,
       beatAtStart,
       reverseTake: message.reverseTake,
@@ -947,12 +970,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       initialPan,
       panWidth,
       accentAt: message.accent ? 0 : -Infinity,
-      acidPhase: 0,
-      metalPhase: 0,
-      wobbleRate: clamp(Number(message.wobbleRate)||2, .5, 8),
-      detunedPhaseA: .17,
-      detunedPhaseB: .53,
-      acidCutoff: 0,
       sawSide: 0,
       sawSideLow: 0,
       sideSample: 0,
@@ -987,22 +1004,19 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       patch.amp[2],
       clamp(patch.amp[3] * (.5 + voice.releaseControl * 1.75) * bank.release, .025, 2.5),
     ];
-    voice.endTime = duration + voice.ampSettings[3];
+    voice.endTime = voice.hitDecay ? Math.max(patch.amp[0] + 8 * voice.hitDecay, noiseLayer?.end ?? 0)
+      : duration + voice.ampSettings[3];
     const angle = (voice.pan + 1) * Math.PI / 4;
     voice.panLeft = fastCos(angle);
     voice.panRight = fastSin(angle);
-    voice.isDrum = role === "drums" || role === "percussion_texture" || voice.kind === "boundary";
-    voice.stereoSaw = !voice.isDrum && role !== "bass" && Boolean(patch.sawWidth);
-    if (!voice.isDrum && role !== "bass") updatePitchedControls(voice);
-    voice.isKick = role === "drums" && note === 36 && voice.kind !== "boundary";
+    voice.stereoSaw = Boolean(patch.sawWidth);
+    updatePitchedControls(voice);
+    voice.isKick = role === "drums" && note === 36 && !boundary;
     this.lastFrequencyByRole.set(role, targetFrequency);
-    voice.release = patch.amp[3];
-    if (role === "drums") voice.release = note === 46 ? .42 : .22;
-    if (voice.kind === "boundary") voice.release = .035;
     if (this.voices.length >= MAX_VOICES) {
       let index = this.voices.findIndex((candidate) => {
         const age = (this.frame - candidate.startFrame) / SAMPLE_RATE;
-        return age > candidate.duration;
+        return age > (candidate.hitDecay ? candidate.endTime : candidate.duration);
       });
       if (index < 0) index = 0;
       this.voices.splice(index, 1);
@@ -1015,12 +1029,31 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     return voice.seed / 4294967296 * 2 - 1;
   }
 
+  noiseLayerSample(voice, time) {
+    const layer = voice.noiseLayer;
+    if (time >= layer.end) return 0;
+    let value = this.random(voice);
+    if (layer.highpass) {
+      layer.highMemory += layer.highpass * (value - layer.highMemory);
+      value -= layer.highMemory;
+    }
+    if (layer.lowpass) {
+      layer.lowMemory += layer.lowpass * (value - layer.lowMemory);
+      value = layer.lowMemory;
+    }
+    if (layer.drive > 1) value = saturate(value * layer.drive);
+    const gain = oneShotEnvelope(time, layer.attack, layer.rate)
+      + (layer.second ? oneShotEnvelope(time - layer.second, layer.attack, layer.secondRate) : 0)
+      + (layer.third ? oneShotEnvelope(time - layer.third, layer.attack, layer.thirdRate) : 0);
+    return value * gain * layer.level;
+  }
+
   regionLevel(id) {
     const mix = this.regionMix.get(id);
     return mix ? mix.value : 1;
   }
 
-  operatorPhases(voice, patch, vibrato, pitchScale = 1) {
+  operatorPhases(voice, patch, vibrato, pitchScale = 1, pitchFall = 0) {
     const bank = voice.gemsBank;
     const detune = voice.pitchedControls?.operatorDetune ??
       (voice.texture * .0007 + voice.chorus * .0018) * bank.detune * bank.stereo;
@@ -1037,7 +1070,8 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       // from their harmonic ratios to create a noise-like cluster.
       const hueWarp = index === 0 ? 1 : 1 + (voice.hue - .5) * .0025 * index;
       const step = voice.fixedOperatorSteps?.[index] ?? phaseStep * patch.ratios[index] * hueWarp * (1 + alternating + vibrato);
-      const phase = voice.phases[index] + step;
+      const drop = pitchFall ? (voice.pitchDropSteps[index] ?? 0) * pitchFall : 0;
+      const phase = voice.phases[index] + step + drop;
       voice.phases[index] = phase < TAU ? phase : phase % TAU;
     }
     if (voice.kind === "presence" || (voice.reducedQuality && patch.analogMix > .1) || !patch.unison) return;
@@ -1166,80 +1200,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     return voice.filterLow;
   }
 
-  acidSample(voice, time, amp) {
-    const patch = voice.patch || PATCHES.bass;
-    const bank = voice.gemsBank;
-    voice.velocity += (voice.targetVelocity - voice.velocity) * .006;
-    const increment = clamp(voice.frequency / SAMPLE_RATE, .000001, .45);
-    voice.acidPhase += increment;
-    if (voice.acidPhase >= 1) voice.acidPhase -= 1;
-    const shape = patch.acidWaveform || "sawtooth";
-    const saw = shape === "sawtooth" ? bandLimitedSaw(voice.acidPhase, increment)
-      : shape === "square" ? bandLimitedPulse(voice.acidPhase, increment, .5)
-      : oscillatorSample(TAU * voice.acidPhase, waveformTable(shape, voice.frequency));
-    const pulse = bandLimitedPulse(voice.acidPhase, increment, .48);
-    const sub = fastSin(TAU * voice.acidPhase);
-    if (patch.metalBass) {
-      voice.metalPhase = (voice.metalPhase + increment * patch.metalRatio) % 1;
-      const basePhase = TAU * voice.acidPhase;
-      const metalPhase = TAU * voice.metalPhase;
-      const phase = TAU * time * voice.wobbleRate / voice.beatSeconds;
-      const gate = Math.pow(.5+.5*fastCos(phase),1.9);
-      const sidebands = fastSin(basePhase * 3 + (1.9 + 4.3*voice.harmonicIntensity)*fastSin(metalPhase))
-        + .42 * fastSin(basePhase * 5) * fastSin(metalPhase * 2);
-      const bite = saturate((sidebands*.71+saw*.22) * 3.6);
-      const color = this.filterSample(voice,bite,400+gate*(1500+voice.brightness*1900),
-        .52+voice.harmonicIntensity*.35,"bandpass");
-      return (.57 * sub + (.08+.82*gate)*color*1.9) * amp * patch.level * bank.level * voice.velocity;
-    }
-    let sample = saw * patch.analogMix + pulse * patch.pulseMix + (patch.subMix || 0) * sub;
-    if (patch.reese) {
-      const detune = patch.detune * .00058;
-      const incA = increment * (1 - detune);
-      const incB = increment * (1 + detune);
-      voice.detunedPhaseA = (voice.detunedPhaseA + incA) % 1;
-      voice.detunedPhaseB = (voice.detunedPhaseB + incB) % 1;
-      sample += (bandLimitedSaw(voice.detunedPhaseA,incA)
-        + bandLimitedSaw(voice.detunedPhaseB,incB)) * patch.reese * .5;
-    }
-    const envelope = fastExpNeg(time * (14 - 7 * voice.harmonicIntensity));
-    const accent = fastExpNeg((time - voice.accentAt) * 17);
-    const clock = voice.startFrame / SAMPLE_RATE + time;
-    const sweep = .5 + .5 * fastSin(TAU * (patch.bassSweep ?? .17) * clock);
-    const wobble = patch.wobble
-      ? 1 - patch.wobble * (.5 + .5 * fastCos(TAU * (patch.wobbleRate || 2) * clock / voice.beatSeconds))
-      : 1;
-    const cutoff = clamp(
-      (patch.cutoff[0] + voice.brightness * patch.cutoff[1] + sweep * (patch.bassSweepDepth ?? 360)
-        + envelope * (720 + 1750 * voice.harmonicIntensity) + accent * 1250) * bank.cutoff * wobble,
-      120, 6600,
-    );
-    const previousCutoff = voice.acidCutoff || cutoff;
-    voice.acidCutoff = previousCutoff + (cutoff - previousCutoff) * .008;
-    const frequency = clamp(Math.PI * voice.acidCutoff / SAMPLE_RATE, .002, .7);
-    const damping = 1 - patch.resonance * (.78 + voice.harmonicIntensity * .19);
-    for (let step = 0; step < 2; step++) {
-      const high = sample - voice.filterLow - damping * voice.filterBand;
-      voice.filterBand += frequency * high;
-      voice.filterLow += frequency * voice.filterBand;
-    }
-    const driven = saturate((voice.filterLow * .82 + voice.filterBand * .22) * patch.drive * bank.drive);
-    const body = (patch.octaveBody || 0) * fastSin(TAU * voice.acidPhase * 2);
-    let output = patch.cleanSub ? driven * .70 + sub * patch.cleanSub * .56 + body : driven;
-    if (patch.bassFmAmount > 0) {
-      voice.metalPhase = (voice.metalPhase + increment * (patch.bassFmRatio ?? 2)) % 1;
-      const decay = fastExpNeg(time / (patch.bassFmDecay ?? .11));
-      const depth = (patch.bassFmIndex ?? 1.8) * (.12 + .88 * decay);
-      const octave = TAU * voice.acidPhase * 2;
-      const tone = fastSin(octave + depth * fastSin(TAU * voice.metalPhase));
-      const low = voice.bassFmLow ?? 0;
-      voice.bassFmLow = low + (tone - low) * BASS_FM_LAYER_HIGHPASS;
-      // Filter low sidebands out of the additional layer before mixing it into the bass.
-      output += .36 * patch.bassFmAmount * (.32 + .68 * decay) * (tone - voice.bassFmLow);
-    }
-    return output * amp * patch.level * bank.level * voice.velocity;
-  }
-
   pitchedSample(voice, time) {
     const patch = voice.patch || PATCHES[voice.role] || PATCHES.lead_synth;
     const bank = voice.gemsBank || blendGemsBank(null, voice.role);
@@ -1254,7 +1214,7 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       const glideSmoothing = Math.min(1, 1 / (SAMPLE_RATE * glideTime));
       voice.frequency += (voice.targetFrequency - voice.frequency) * glideSmoothing;
     }
-    if (voice.role === "lead_synth") voice.velocity += (voice.targetVelocity - voice.velocity) * .006;
+    if (voice.role === "lead_synth" || voice.role === "bass") voice.velocity += (voice.targetVelocity - voice.velocity) * .006;
     const isPresence = voice.kind === "presence";
     const stereoSaw = !isPresence && patch.sawWidth;
     const ampSettings = isPresence
@@ -1262,17 +1222,22 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
         ? [.12 * bank.attack, .32, .74, .25 * bank.release]
         : [.025 * bank.attack, .12, .68, .18 * bank.release])
       : voice.ampSettings;
-    const amp = envelope(time, voice.duration, ampSettings);
+    if (!isPresence && time >= voice.endTime) {
+      voice.finished = true;
+      return 0;
+    }
+    const amp = voice.hitDecay
+      ? oneShotEnvelope(time, patch.amp[0], 1 / voice.hitDecay)
+      : envelope(time, voice.duration, ampSettings);
     // At the very first sample an attack envelope is legitimately zero. That
     // is silence at the start of a note, not the end of the voice. Previously
     // every event note/chord was removed at time === 0, leaving only the
     // continuous presence layer audible.
-    if (amp <= 0) {
-      voice.finished = !isPresence && time >= voice.endTime;
+    const noiseLayer = !isPresence && voice.noiseLayer;
+    if (amp <= 0 && !noiseLayer) {
       if (stereoSaw) voice.sideSample = 0;
       return 0;
     }
-    if (voice.role === "bass") return this.acidSample(voice, time, amp) * bassVolumeGain(voice, time);
     const controls = voice.pitchedControls;
     const vibratoDepth = controls?.vibratoDepth ?? (patch.vibrato[0] + voice.chorus * .08 + voice.speed * .025)
       * bank.vibrato * bank.lfo1Depth;
@@ -1288,7 +1253,8 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     const pitchScale = Math.abs(pitchSemitones) > .001
       ? 1 + pitchRatio + pitchRatio * pitchRatio * .5
       : 1;
-    this.operatorPhases(voice, patch, vibrato, pitchScale);
+    const pitchFall = voice.pitchDropSteps ? fastExpNeg(time / (patch.pitchFallTime ?? .02)) : 0;
+    this.operatorPhases(voice, patch, vibrato, pitchScale, pitchFall);
     // Visual features shape timbre inside a restrained range. Event voices
     // retain enough FM movement to identify each instrument, while the quiet
     // presence layer stays almost carrier-like and cannot mask melody/chords.
@@ -1311,7 +1277,12 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     const tables = voice.operatorTables;
     const carrierGain = operatorGainAt(voice, patch, 0, time);
     let sample = 0;
-    if (patch.algorithm === "serial") {
+    if (patch.algorithm === "additive") {
+      for (let index = 0; index < 4; index++) {
+        sample += oscillatorSample(p[index], tables?.[index]) * operatorGainAt(voice, patch, index, time);
+      }
+      sample *= .44;
+    } else if (patch.algorithm === "serial") {
       if (reducedOperators) {
         sample = oscillatorSample(p[0] + oscillatorSample(p[1], tables?.[1]) * index1, tables?.[0]);
       } else {
@@ -1353,7 +1324,7 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
         voice.feedbackSample = o4;
       }
     }
-    if (patch.algorithm !== "parallel" && patch.algorithm !== "carriers") sample *= carrierGain;
+    if (patch.algorithm !== "parallel" && patch.algorithm !== "carriers" && patch.algorithm !== "additive") sample *= carrierGain;
     const analog = this.analogSample(voice, patch, bank, pitchScale, vibrato, isPresence, timbreLfo);
     if (!stereoSaw) sample += analog;
     if (patch.noise && !isPresence) sample += this.random(voice) * patch.noise * bank.noise * (.24 + voice.texture * .55);
@@ -1370,7 +1341,7 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       : (fastSin(voice.unisonPhases[0]) + fastSin(voice.unisonPhases[1])) * .5;
     sample = isPresence
       ? fundamental * .88 + sample * .12
-      : fundamental * .36 + sample * .72 + unison * unisonAmount * .32;
+      : fundamental * (patch.fundamentalMix ?? .36) + sample * .72 + unison * unisonAmount * .32;
     if (stereoSaw) sample = sample * (1 - patch.sawBlend) + analog * patch.sawBlend * 1.38;
     sample = this.combSample(
       voice,
@@ -1381,7 +1352,13 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     );
     const cutoffBase = controls?.cutoff ??
       (patch.cutoff[0] + (patch.cutoff[1] - patch.cutoff[0]) * voice.brightness ** 1.45) * bank.cutoff;
-    const cutoff = clamp(cutoffBase * clamp(1 + timbreLfo * .32, .62, 1.4), 80, 16000);
+    const envelopeHz = patch.filterEnvelopeHz
+      ? patch.filterEnvelopeHz * fastExpNeg(time / patch.filterEnvelopeDecay) : 0;
+    const sweepHz = patch.filterLfoHz
+      ? patch.filterLfoHz * (.5 + .5 * fastSin(TAU * (patch.filterLfoRate ?? 0) * (voice.startFrame / SAMPLE_RATE + time))) : 0;
+    const accentHz = patch.filterAccentHz && time >= voice.accentAt
+      ? patch.filterAccentHz * fastExpNeg((time - voice.accentAt) * 17) : 0;
+    const cutoff = clamp(cutoffBase * clamp(1 + timbreLfo * .32, .62, 1.4) + envelopeHz + sweepHz + accentHz, 80, 16000);
     let filtered = this.filterSample(
       voice,
       sample,
@@ -1402,151 +1379,16 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     filtered = this.digitalShape(voice, filtered, patch, bank, isPresence);
     const drive = controls?.drive ?? patch.drive * bank.drive * (1 + voice.saturation * .45 + voice.harmonicIntensity * .35);
     const driven = saturate(filtered * drive);
-    const level = amp * patch.level * bank.level * voice.velocity;
+    const tremolo = patch.volumeLfoDepth ? volumeLfoGain(voice, time) : 1;
+    const level = amp * patch.level * bank.level * voice.velocity * tremolo;
     if (stereoSaw) {
       voice.sawSideLow += (voice.sawSide - voice.sawSideLow) * clamp(4 * cutoff / SAMPLE_RATE, .01, .84);
       const side = voice.sawSideLow * patch.sawWidth * patch.sawBlend * 1.8;
       voice.sideSample = side / (1 + Math.abs(side)) * level;
     }
-    return driven * level;
-  }
-
-  drumSample(voice, time) {
-    const note = Math.round(voice.note);
-    const velocity = voice.velocity;
-    const patch = voice.patch || PATCHES[voice.role] || PATCHES.drums;
-    if (voice.kind === "boundary") {
-      const env = fastExpNeg(time * 85);
-      const metallic = fastSin(TAU * 1700 * time + fastSin(TAU * 2630 * time) * 2.6);
-      return this.shapeDrum(voice, metallic * env * .1 * velocity, time, time > .07);
-    }
-    if (voice.role === "percussion_texture") return this.percussionSample(voice, time);
-    const settings = voice.drumSettings;
-    const edits = voice.drumOverrides;
-    if (note === 36) {
-      const base = edits?.fundamental ?? patch.kick?.[0] ?? settings.fundamental;
-      const drop = edits?.sweep ?? patch.kick?.[1] ?? settings.sweep;
-      const decay = edits?.decay ?? patch.kick?.[2] ?? settings.decay;
-      const sweepRate = edits?.sweepRate ?? settings.sweepRate;
-      const clickLevel = edits?.click ?? settings.click;
-      const level = edits?.level ?? patch.kickLevel ?? settings.level;
-      const env = fastExpNeg(time * decay);
-      const frequency = base + drop * fastExpNeg(time * sweepRate);
-      voice.phases[0] += TAU * frequency / SAMPLE_RATE;
-      // Give the beater a short band of noise, without a fixed-frequency ring.
-      const noise = this.random(voice);
-      const low = voice.kickClickLow ?? 0;
-      const band = voice.kickClickBand ?? 0;
-      voice.kickClickLow = low + (noise - low) * KICK_CLICK_HIGHPASS;
-      voice.kickClickBand = band + (noise - voice.kickClickLow - band) * KICK_CLICK_LOWPASS;
-      const click = voice.kickClickBand * .48 * fastExpNeg(time * 155);
-      const body = oscillatorSample(voice.phases[0], voice.drumBodyTable) * env;
-      voice.finished = time > .48;
-      const sample = (body + click * clickLevel) * velocity * level;
-      if (voice.drumFilter) return this.shapeDrum(voice, sample, time, voice.finished);
-      return saturate(sample * voice.gemsBank.drive) * voice.gemsBank.level;
-    }
-    if (note === 38) {
-      if (patch.snare) {
-        const [fundamental, decay, level] = patch.snare;
-        const noise = this.random(voice);
-        voice.snareLow = (voice.snareLow || 0) + (noise - (voice.snareLow || 0)) * .24;
-        const snap = (noise - voice.snareLow) * fastExpNeg(time * (decay + 9));
-        const body = oscillatorSample(TAU * fundamental * time + fastSin(TAU * 347 * time) * .7, voice.drumBodyTable)
-          * fastExpNeg(time * 19);
-        const crack = patch.impactSnare
-          ? (noise*.52+fastSin(TAU*385*time)*.20)*fastExpNeg(time*31) : 0;
-        return this.shapeDrum(voice, (body * .60 + snap * .68 + crack) * level * velocity, time, time > .45);
-      }
-      const env = fastExpNeg(time * (edits?.decay ?? (patch.snareDecay || settings.decay)));
-      const phase = TAU * (edits?.fundamental ?? settings.fundamental) * time + fastSin(TAU * 317 * time) * 1.4;
-      const tone = oscillatorSample(phase, voice.drumBodyTable);
-      const noise = this.random(voice) * (edits?.noise ?? settings.noise);
-      const sample = (tone * (edits?.body ?? settings.body) + noise) * env * (edits?.level ?? settings.level) * velocity;
-      return this.shapeDrum(voice, sample, time, time > .5);
-    }
-    if (note === 39) {
-      const decay = edits?.decay ?? settings.decay;
-      const spacing = edits?.spacing ?? settings.spacing;
-      const second = .018 * spacing;
-      const third = .038 * spacing;
-      const pulses = fastExpNeg(time * decay)
-        + (time > second ? fastExpNeg((time - second) * (decay + 10)) : 0)
-        + (time > third ? fastExpNeg((time - third) * (decay + 20)) : 0);
-      return this.shapeDrum(voice, this.random(voice) * pulses * (edits?.level ?? settings.level) * velocity, time, time > .32);
-    }
-    if (note === 49 && patch.impactSnare) {
-      const noise=this.random(voice);
-      voice.snareLow=(voice.snareLow||0)+(noise-(voice.snareLow||0))*.28;
-      const wash=(noise-voice.snareLow)*.32+fastSin(TAU*4927*time+2.1*fastSin(TAU*1731*time))*.11;
-      return this.shapeDrum(voice,wash*fastExpNeg(time*6.6)*velocity,time,time>.82);
-    }
-    if (note === 42 || note === 46) {
-      const decay = edits?.decay ?? (settings.decay * (patch.hatDecay || 1));
-      const env = fastExpNeg(time * decay);
-      const metalTime = time * (edits?.metalPitch ?? settings.metalPitch);
-      const metallic = (
-        fastSin(TAU * 2180 * metalTime + voice.phases[0])
-        + fastSin(TAU * 3082.52 * metalTime + voice.phases[1])
-        + fastSin(TAU * 3771.4 * metalTime + voice.phases[2])
-        + fastSin(TAU * 5166.6 * metalTime + voice.phases[3])
-      ) * (edits?.metal ?? settings.metal);
-      return this.shapeDrum(
-        voice,
-        (metallic + this.random(voice) * (edits?.noise ?? settings.noise)) * env
-          * (edits?.level ?? patch.hatLevel ?? settings.level) * velocity,
-        time,
-        time > (note === 46 ? .75 : .24),
-      );
-    }
-    if (settings?.kind === "tom") {
-      const frequency = (edits?.fundamental ?? settings.fundamental)
-        + (edits?.sweep ?? settings.sweep) * fastExpNeg(time * 49);
-      const decay = edits?.decay ?? settings.decay;
-      voice.phases[0] += TAU * frequency / SAMPLE_RATE;
-      const body = oscillatorSample(voice.phases[0], voice.drumBodyTable) * fastExpNeg(time * decay);
-      const head = fastSin(voice.phases[0] * 1.63) * .15 * fastExpNeg(time * (decay + 20));
-      const stick = this.random(voice) * (edits?.noise ?? settings.noise) * fastExpNeg(time * 112);
-      const level = (edits?.level ?? settings.level) * velocity;
-      return this.shapeDrum(voice, (body + head + stick) * level, time, time > .32);
-    }
-    const env = fastExpNeg(time * 12);
-    const frequency = 95 + (note - 37) * 18 + 65 * fastExpNeg(time * 25);
-    voice.phases[0] += TAU * frequency / SAMPLE_RATE;
-    return this.shapeDrum(
-      voice,
-      fastSin(voice.phases[0] + fastSin(voice.phases[0] * 1.47) * 1.2) * env * .2 * velocity,
-      time,
-      time > .55,
-    );
-  }
-
-  percussionSample(voice, time) {
-    const { note, patch, velocity } = voice;
-    const noise = this.random(voice);
-    voice.snareLow = (voice.snareLow || 0) + (noise - (voice.snareLow || 0)) * .25;
-    let sample, tail;
-    if (note === 42 || note === 46) {
-      // Filtered noise gives the shaker a grainy, unpitched sound.
-      const attack = Math.min(1, time * 215);
-      tail = note === 46 ? .23 : .13;
-      sample = (.70 * noise - .52 * voice.snareLow) * attack * fastExpNeg(time * (note === 46 ? 20 : 42)) * .84;
-    } else if (note === 37 || note === 39 || note === 38) {
-      const rebound = note === 39 && time > .013 ? fastExpNeg((time - .013) * 85) * .46 : 0;
-      sample = (noise * .47 + voice.snareLow * .53) * (fastExpNeg(time * 66) + rebound) * .90;
-      tail = .12;
-    } else {
-      // A falling sine with a short noise attack behaves like a struck skin.
-      const frequency = (note === 45 ? 178 : 130) + 52 * fastExpNeg(time * 42);
-      voice.phases[0] += TAU * frequency / SAMPLE_RATE;
-      sample = fastSin(voice.phases[0]) * fastExpNeg(time * 22) * .82 + noise * fastExpNeg(time * 92) * .33;
-      tail = .22;
-    }
-    const cutoff = patch.cutoff[0] + (patch.cutoff[1] - patch.cutoff[0]) * voice.brightness;
-    const filtered = this.filterSample(voice, this.circuitSample(voice, sample, time, patch),
-      cutoff, patch.resonance, patch.filterMode);
-    voice.finished = time >= tail;
-    return saturate(filtered * patch.drive) * velocity * patch.level * voice.gemsBank.level;
+    const noise = noiseLayer ? this.noiseLayerSample(voice, time) * patch.level * bank.level * voice.velocity * tremolo : 0;
+    const output = driven * level + noise;
+    return patch.circuitMix > 0 ? this.circuitSample(voice, output, time, patch) : output;
   }
 
   circuitSample(voice, sample, time, parameters) {
@@ -1605,24 +1447,6 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
     return gain;
   }
 
-  shapeDrum(voice, sample, time, finished) {
-    const bank = voice.gemsBank || blendGemsBank(null, voice.role);
-    const patch = voice.patch || PATCHES[voice.role] || PATCHES.drums;
-    const transient = this.random(voice) * (patch.transient || .4) * bank.transient
-      * fastExpNeg(time * 95) * .035;
-    const filtered = this.filterSample(
-      voice,
-      this.circuitSample(voice, sample, time, voice.drumOverrides) + transient,
-      clamp(patch.cutoff[1] * bank.cutoff, 600, 16000),
-      clamp((patch.resonance ?? .25) * bank.resonance, 0, .9),
-      patch.filterMode || "lowpass",
-    );
-    const shaped = this.digitalShape(voice, filtered, patch, bank, false);
-    voice.finished = finished;
-    const drive = voice.drumFilter ? patch.drive / PATCHES.drums.drive : 1;
-    return saturate(shaped * bank.drive * drive) * bank.level;
-  }
-
   process(_inputs, outputs) {
     if (typeof currentFrame === "number") this.frame = currentFrame;
     const output = outputs[0];
@@ -1670,7 +1494,7 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
       voice.sends = mix?.sends;
       voice.stem = stemPorts && outputs[stemPorts.get(voice.role)];
       const controls = this.expression.get(voice.regionId);
-      if (!controls || voice.isDrum) continue;
+      if (!controls || voice.role === "drums" || voice.role === "percussion_texture") continue;
       const accent = voice.role === "bass" && voice.accentAt >= 0 ? .12 : 0;
       const brightness = clamp(controls.brightness + accent, 0, 1);
       const timbreChanged = brightness !== voice.brightness || controls.harmonicIntensity !== voice.harmonicIntensity
@@ -1719,17 +1543,13 @@ class StreetArtFMProcessor extends AudioWorkletProcessor {
           this.kickEnvelope = Math.max(this.kickEnvelope, voice.velocity * voice.renderMix);
         }
         const time = (absoluteFrame - voice.startFrame) / SAMPLE_RATE;
-        let sample = voice.isDrum ? this.drumSample(voice, time) : this.pitchedSample(voice, time);
-        if (voice.drumEnvelope && voice.kind !== "boundary") {
-          sample *= envelope(time, voice.duration, voice.ampSettings);
-          voice.finished ||= time >= voice.endTime;
-        }
+        let sample = this.pitchedSample(voice, time);
         if (voice.finished) {
           this.voices.splice(index, 1);
           continue;
         }
         let side = left === right ? 0 : voice.sideSample;
-        if (!voice.isDrum && (voice.patch.gateDepth > 0 || voice.patch.ringMix > 0)) {
+        if (voice.patch.gateDepth > 0 || voice.patch.ringMix > 0) {
           const electronic = this.electronicGain(voice, time);
           sample *= electronic;
           side *= electronic;
